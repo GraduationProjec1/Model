@@ -94,6 +94,24 @@ def frozen_row_mask(train_rows, n_classes, seen_classes):
 
 SHARED_AFTER_TASK1 = ['input_proj', 'query_tf', 'query_position_embeddings', 'reference_points', 'level_embed', 'bbox_embed']
 
+# progress-bar names of the losses; *_enc: the encoder proposals of two-stage (Q1)
+LOSS_SHORT_NAMES = {'loss_ce': 'ce', 'loss_giou': 'giou', 'cardinality_error': 'car', 'training_loss': 'tr',
+					'loss_bbox': 'bbox', 'query_loss': 'QL', 'loss_ddl': 'DDL', 'loss_feature_kd': 'FKD',
+					'loss_prop': 'PROP', 'loss_ce_enc': 'ce_enc', 'loss_bbox_enc': 'bbox_enc',
+					'loss_giou_enc': 'giou_enc', 'cardinality_error_enc': 'car_enc'}
+
+
+def frozen_parameters(model, freeze, tune):
+	"""Ids of the parameters to freeze: a parameter is frozen when a part of its name is in ``freeze`` and none is in
+	``tune``. A parameter with several names (HF registers the class/box heads of box refine and two-stage also under
+	``model.decoder``) is frozen only when every name is, so ``--freeze decoder`` treats those heads as in the plain
+	model (Q1)."""
+	frozen, kept = set(), set()
+	for name, param in model.named_parameters(remove_duplicate=False):
+		parts = set(name.split('.'))
+		(frozen if parts & set(freeze) and not parts & set(tune) else kept).add(id(param))
+	return frozen - kept
+
 class local_trainer(pl.LightningModule):
 	def __init__(self, train_loader, val_loader, test_dataset, args, local_evaluator, task_id, eval_mode=False):
 		super().__init__()
@@ -125,6 +143,7 @@ class local_trainer(pl.LightningModule):
 		detr_config.prompt_cross_attn = getattr(args, 'prompt_cross_attn', 0)
 		detr_config.xattn_alpha_max = getattr(args, 'xattn_alpha_max', 0.5)
 		detr_config.query_proposals = getattr(args, 'query_proposals', 0)
+		detr_config.dual_stream = getattr(args, 'dual_stream', 0)
 		detr_config.lambda_prop = getattr(args, 'lambda_prop', 1.0)
 		detr_config.task_num_classes = args.task_num_classes
 		detr_config.use_shared_pool = args.use_shared
@@ -598,10 +617,9 @@ class local_trainer(pl.LightningModule):
 	
 	def training_step(self, batch, batch_idx):
 		loss, loss_dict = self.common_step(batch, batch_idx)
-		short_map = {'loss_ce':'ce','loss_giou':'giou','cardinality_error':'car','training_loss':'tr','loss_bbox':'bbox', 'query_loss':'QL', 'loss_ddl':'DDL', 'loss_feature_kd':'FKD', 'loss_prop':'PROP'}
 		self.log("tr", loss, prog_bar=True)
 		for k,v in loss_dict.items():
-			self.log(short_map[k], v.item(), prog_bar=True)
+			self.log(LOSS_SHORT_NAMES[k], v.item(), prog_bar=True)
 
 		is_last_epoch = (self.current_epoch == self.args.epochs - 1) if hasattr(self.args, 'epochs') else False
 		if is_last_epoch:
@@ -792,15 +810,10 @@ class local_trainer(pl.LightningModule):
 			if self.task_id > 1 and self.args.freeze_shared_after_task1:
 				freeze += SHARED_AFTER_TASK1
 			tune = self.args.tune_after_task1.split(',') if self.task_id > 1 and self.args.tune_after_task1 else []
-			for id, (name, params) in enumerate(self.model.named_parameters()):
-				params.requires_grad = True
-				flag = False
-				parts = name.split('.')
-				for n in parts:
-					if n in freeze and not set(parts) & set(tune):
-						params.requires_grad = False
-						flag = True
-				if not flag:
+			frozen = frozen_parameters(self.model, freeze, tune)
+			for name, params in self.model.named_parameters():
+				params.requires_grad = id(params) not in frozen
+				if params.requires_grad:
 					print ('Trainable ..', name, "  Req grad .. ",params.requires_grad, file=self.args.log_file)
 			self.log_trainable_parameters()
 		self.check_reuse_features()

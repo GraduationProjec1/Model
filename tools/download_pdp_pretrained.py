@@ -1,6 +1,7 @@
 """Download the public COCO-pretrained Deformable DETR checkpoint for PDP.
 
-Run from the repo root: python -m tools.download_pdp_pretrained
+Run from the repo root: python -m tools.download_pdp_pretrained [--repo-id ...]
+Q1 (two-stage): --repo-id SenseTime/deformable-detr-with-box-refine-two-stage, pinned like the default.
 Only detector config, processor config and safetensors weights are downloaded.
 """
 
@@ -18,6 +19,10 @@ from autocheckout.model_acceptance import now
 
 REPO_ID = "SenseTime/deformable-detr"
 DEFAULT_REVISION = "83ecd26945199939cb82806f988debdb71e6f43e"
+PINNED_REVISIONS = {
+    REPO_ID: DEFAULT_REVISION,
+    "SenseTime/deformable-detr-with-box-refine-two-stage": "e74bff70d69f3e825f6cefaf179bfba707f92054",
+}
 FILES = ["config.json", "preprocessor_config.json", "model.safetensors"]
 
 
@@ -29,14 +34,17 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def download_pretrained(cache_dir, *, revision=DEFAULT_REVISION, offline=False):
+def download_pretrained(cache_dir, *, revision=None, offline=False, repo_id=REPO_ID):
     from huggingface_hub import HfApi, snapshot_download
 
+    revision = revision or PINNED_REVISIONS.get(repo_id)
+    if revision is None:
+        raise ValueError(f"No pinned revision for {repo_id}; pass --revision")
     started_at = now()
-    resolved = revision if offline else HfApi().model_info(REPO_ID, revision=revision, token=False).sha
+    resolved = revision if offline else HfApi().model_info(repo_id, revision=revision, token=False).sha
     snapshot = Path(
         snapshot_download(
-            repo_id=REPO_ID,
+            repo_id=repo_id,
             revision=resolved,
             cache_dir=str(cache_dir),
             allow_patterns=FILES,
@@ -58,10 +66,10 @@ def download_pretrained(cache_dir, *, revision=DEFAULT_REVISION, offline=False):
     for name in FILES[:2]:
         json.loads((snapshot / name).read_text())
     return {
-        "repo_id": REPO_ID,
+        "repo_id": repo_id,
         "requested_revision": revision,
         "resolved_revision": snapshot.name,
-        "source_url": f"https://huggingface.co/{REPO_ID}/tree/{snapshot.name}",
+        "source_url": f"https://huggingface.co/{repo_id}/tree/{snapshot.name}",
         "snapshot_dir": str(snapshot),
         "files": files,
         "offline": offline,
@@ -74,13 +82,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-dir", type=Path, default=Path("runs/pretrained/hf-cache"))
     parser.add_argument("--manifest", type=Path, default=Path("runs/pretrained/deformable_detr.json"))
+    parser.add_argument("--repo-id", default=REPO_ID, help="Q1: SenseTime/deformable-detr-with-box-refine-two-stage")
     parser.add_argument(
-        "--revision", default=DEFAULT_REVISION, help="Branch/tag or full commit hash; resolved SHA is recorded"
+        "--revision", help="Branch/tag or full commit hash (default: pinned for --repo-id); resolved SHA is recorded"
     )
     parser.add_argument("--offline", action="store_true", help="Reuse cached files only; never contact the Hub")
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1" if args.offline else "0"
-    result = download_pretrained(args.cache_dir.resolve(), revision=args.revision, offline=args.offline)
+    result = download_pretrained(args.cache_dir.resolve(), revision=args.revision, offline=args.offline,
+                                 repo_id=args.repo_id)
     save_json(args.manifest, result, indent=2)
     print(json.dumps(result, indent=2))
     return 0

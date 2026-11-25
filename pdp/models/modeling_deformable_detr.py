@@ -591,8 +591,10 @@ class DeformableDetrMultiscaleDeformableAttention(nn.Module):
     Multiscale deformable attention as proposed in Deformable DETR.
     """
 
-    def __init__(self, config: DeformableDetrConfig, num_heads: int, n_points: int):
+    def __init__(self, config: DeformableDetrConfig, num_heads: int, n_points: int, dual_stream: bool = False):
         super().__init__()
+        # Q2: offsets from the position embedding only, attention weights from the content only (same layers)
+        self.dual_stream = bool(dual_stream)
         if config.d_model % num_heads != 0:
             raise ValueError(
                 f"embed_dim (d_model) must be divisible by num_heads, but got {config.d_model} and {num_heads}"
@@ -657,8 +659,12 @@ class DeformableDetrMultiscaleDeformableAttention(nn.Module):
         output_attentions: bool = False,
         xattn_delta=None,
     ):
+        if self.dual_stream and position_embeddings is None:
+            raise ValueError('dual_stream (Q2) needs the position embeddings of the queries')
+        content = hidden_states
         if position_embeddings is not None:
             hidden_states = self.with_pos_embed(hidden_states, position_embeddings)
+        offset_input, weight_input = (position_embeddings, content) if self.dual_stream else (hidden_states, hidden_states)
 
         batch_size, num_queries, _ = hidden_states.shape
         batch_size, sequence_length, _ = encoder_hidden_states.shape
@@ -671,10 +677,10 @@ class DeformableDetrMultiscaleDeformableAttention(nn.Module):
         if attention_mask is not None:
             value = value.masked_fill(~attention_mask[..., None], float(0))
         value = value.view(batch_size, sequence_length, self.n_heads, self.d_model // self.n_heads)
-        sampling_offsets = self.sampling_offsets(hidden_states).view(
+        sampling_offsets = self.sampling_offsets(offset_input).view(
             batch_size, num_queries, self.n_heads, self.n_levels, self.n_points, 2
         )
-        attention_weights = self.attention_weights(hidden_states).view(
+        attention_weights = self.attention_weights(weight_input).view(
             batch_size, num_queries, self.n_heads, self.n_levels * self.n_points
         )
         if xattn_delta is not None:
@@ -959,6 +965,7 @@ class DeformableDetrDecoderLayer(nn.Module):
             config,
             num_heads=config.decoder_attention_heads,
             n_points=config.decoder_n_points,
+            dual_stream=getattr(config, 'dual_stream', 0),
         )
         self.encoder_attn_layer_norm = nn.LayerNorm(self.embed_dim)
         self.fc1 = nn.Linear(self.embed_dim, config.decoder_ffn_dim)
@@ -1791,13 +1798,15 @@ class DeformableDetrModel(DeformableDetrPreTrainedModel):
             delta_bbox = self.decoder.bbox_embed[-1](object_query_embedding)
             enc_outputs_coord_logits = delta_bbox + output_proposals
 
-            topk = self.config.two_stage_num_proposals
-            topk_proposals = torch.topk(enc_outputs_class[..., 0], topk, dim=1)[1]
-            topk_coords_logits = torch.gather(
-                enc_outputs_coord_logits, 1, topk_proposals.unsqueeze(-1).repeat(1, 1, 4)
-            )
-
-            topk_coords_logits = topk_coords_logits.detach()
+            if proposals is None:
+                topk = self.config.two_stage_num_proposals
+                topk_proposals = torch.topk(enc_outputs_class[..., 0], topk, dim=1)[1]
+                topk_coords_logits = torch.gather(
+                    enc_outputs_coord_logits, 1, topk_proposals.unsqueeze(-1).repeat(1, 1, 4)
+                )
+                proposals = topk_coords_logits.detach()
+            # Q1: the second pass reuses the top-k of the first (proposal_boxes), as C1 does: same queries, same order
+            topk_coords_logits = proposals
             reference_points = topk_coords_logits.sigmoid()
             init_reference_points = reference_points
             pos_trans_out = self.pos_trans_norm(self.pos_trans(self.get_proposal_pos_embed(topk_coords_logits)))
@@ -2070,6 +2079,10 @@ class DeformableDetrForObjectDetection(DeformableDetrPreTrainedModel):
                 for i in range(self.config.decoder_layers - 1):
                     aux_weight_dict.update({k + f"_{i}": v for k, v in weight_dict.items()})
                 weight_dict.update(aux_weight_dict)
+            if self.config.two_stage:
+                # Q1: the binary loss of the encoder proposals (criterion keys *_enc), as in HF; without it the
+                # objectness that picks the top-k never trains
+                weight_dict.update({k + "_enc": v for k, v in weight_dict.items() if k in ("loss_ce", "loss_bbox", "loss_giou")})
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
             if outputs.proposal_logits is not None:
                 loss_dict['loss_prop'] = self.proposal_loss(outputs, labels, weight_dict)
@@ -2327,7 +2340,7 @@ class DeformableDetrLoss(nn.Module):
             enc_outputs = outputs["enc_outputs"]
             bin_targets = copy.deepcopy(targets)
             for bt in bin_targets:
-                bt["labels"] = torch.zeros_like(bt["labels"])
+                bt["class_labels"] = torch.zeros_like(bt["class_labels"])  # Q1: every object is class 0 (objectness)
             indices = self.matcher(enc_outputs, bin_targets)
             for loss in self.losses:
                 l_dict = self.get_loss(loss, enc_outputs, bin_targets, indices, num_boxes)

@@ -8,7 +8,7 @@ from conftest import REPO_ROOT
 from pdp_helpers import main_args
 
 PILOT_EFF_BATCH_32 = {"P1", "P2", "P3", "FSA_pilot"}
-NO_TF32 = {"FSA", "DET"}
+NO_TF32 = {"FSA", "FSA_2S", "FSA_DS", "DET"}
 CONFIGS = sorted(p for p in (REPO_ROOT / "configs/exp").glob("*.sh") if p.name != "common.sh")
 
 
@@ -49,3 +49,29 @@ def test_method_comparison_starts_from_fsa_and_e3_coco_from_the_paper_checkpoint
         assert main_args(args).repo_name == "/data/runs/FSA/task_1/hf_model", name
     args = sourced(REPO_ROOT / "configs/exp/E3_coco.sh")[4]
     assert main_args(args).repo_name == "SenseTime/deformable-detr"
+
+
+@pytest.mark.parametrize("base,q1,repo", [
+    ("FSA", "FSA_2S", "SenseTime/deformable-detr-with-box-refine-two-stage"),
+    ("E1", "E1_2S", "/data/runs/FSA_2S/task_1/hf_model"),
+])
+def test_q1_configs_differ_from_their_base_only_by_two_stage(base, q1, repo):
+    plain = vars(main_args(sourced(REPO_ROOT / f"configs/exp/{base}.sh")[4]))
+    two_stage = vars(main_args(sourced(REPO_ROOT / f"configs/exp/{q1}.sh")[4]))
+    changed = {k for k in plain if plain[k] != two_stage[k]}
+    assert changed == {"repo_name", "two_stage", "with_box_refine"}
+    assert two_stage["repo_name"] == repo and two_stage["two_stage"] and two_stage["with_box_refine"]
+
+
+@pytest.mark.parametrize("base,q2,changed", [
+    ("FSA", "FSA_DS", {"dual_stream"}),
+    ("E1", "E1_DS", {"repo_name", "dual_stream"}),
+    ("E1", "E1_DSB", {"repo_name", "dual_stream", "prompt_cross_attn"}),
+])
+def test_q2_configs_differ_from_their_base_only_by_dual_stream(base, q2, changed):
+    plain = vars(main_args(sourced(REPO_ROOT / f"configs/exp/{base}.sh")[4]))
+    dual = vars(main_args(sourced(REPO_ROOT / f"configs/exp/{q2}.sh")[4]))
+    assert {k for k in plain if plain[k] != dual[k]} == changed
+    assert dual["dual_stream"] == 1
+    if "repo_name" in changed:
+        assert dual["repo_name"] == "/data/runs/FSA_DS/task_1/hf_model"

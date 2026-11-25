@@ -58,3 +58,17 @@ def test_wrong_snapshot_revision_is_rejected(tmp_path, snapshot):
         api.return_value.model_info.return_value = SimpleNamespace(sha="b" * 40)
         with pytest.raises(ValueError, match="revision"):
             download_pretrained(tmp_path / "cache")
+
+
+def test_q1_two_stage_repo_is_pinned_to_its_own_revision(tmp_path, snapshot):
+    from tools.download_pdp_pretrained import PINNED_REVISIONS
+
+    repo = "SenseTime/deformable-detr-with-box-refine-two-stage"
+    with patch("huggingface_hub.HfApi") as api, patch("huggingface_hub.snapshot_download") as download:
+        api.return_value.model_info.return_value = SimpleNamespace(sha=REVISION)
+        download.return_value = str(snapshot)
+        result = download_pretrained(tmp_path / "cache", repo_id=repo)
+    assert api.return_value.model_info.call_args.args == (repo,)
+    assert api.return_value.model_info.call_args.kwargs["revision"] == PINNED_REVISIONS[repo]
+    assert download.call_args.kwargs["repo_id"] == repo
+    assert result["repo_id"] == repo and result["source_url"].startswith(f"https://huggingface.co/{repo}/")

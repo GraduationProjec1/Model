@@ -115,6 +115,9 @@ def get_args_parser():
                         help='Enable box refinement in the decoder')
     parser.add_argument('--two_stage', default=False, action='store_true', 
                         help='Enable two-stage Deformable DETR')
+    parser.add_argument('--dual_stream', default=0, type=int,
+                        help='Q2: decoder cross-attn offsets from the query position only, weights from its content only '
+                             '(changes the frozen decoder: train FSA with it)')
 
     parser.add_argument('--set_cost_class', default=2, type=float, 
                         help="Coefficient for classification cost in matching")

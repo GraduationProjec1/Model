@@ -54,6 +54,8 @@ def validate_runtime(args, runtime):
         ("per_query_prompt", "per_query_prompt"),
         ("prompt_cross_attn", "prompt_cross_attn"),
         ("query_proposals", "query_proposals"),
+        ("two_stage", "two_stage"),
+        ("with_box_refine", "with_box_refine"),
         ("num_prompts", "num_prompts"),
         ("prompt_len", "prompt_len"),
         ("use_shared", "use_shared_pool"),
@@ -67,6 +69,9 @@ def validate_runtime(args, runtime):
         )
         if expected is not None and getattr(args, arg, 0 if arg in UPGRADES else None) != expected:
             raise ValueError(f"Requested {arg} conflicts with checkpoint runtime")
+    # Q2 changes how the frozen decoder computes: a checkpoint without it (no key) is dual_stream 0
+    if getattr(args, "dual_stream", 0) != config.get("dual_stream", 0):
+        raise ValueError("Requested dual_stream conflicts with checkpoint runtime (Q2: train FSA with it)")
 
 
 def model_config(args, default_factory):
@@ -92,6 +97,10 @@ def model_config(args, default_factory):
         config.use_pretrained_backbone = (
             False
         )
+    two_stage, box_refine = bool(getattr(args, "two_stage", False)), bool(getattr(args, "with_box_refine", False))
+    if two_stage and not box_refine:
+        raise ValueError("--two_stage needs --with_box_refine (HF two-stage refines the boxes of the proposals)")
+    config.two_stage, config.with_box_refine = two_stage, box_refine
     return config
 
 

@@ -60,24 +60,33 @@ def _on(box: np.ndarray, label: int, labels: np.ndarray, boxes: np.ndarray) -> b
     return bool(same.any() and box_iou(box[None], boxes[same]).max() >= MATCH_IOU)
 
 
+def gt_errors(gt_labels: np.ndarray, gt_boxes: np.ndarray, labels: np.ndarray, boxes: np.ndarray,
+              low_labels: np.ndarray, low_boxes: np.ndarray, nms_labels: np.ndarray,
+              nms_boxes: np.ndarray) -> tuple[dict[int, int], list[tuple[int, str, int, int]]]:
+    """GT -> counted box pairs, and the errors of the GT objects as (GT index, kind, GT label, counted label)."""
+    pairs = _match(gt_boxes, boxes)
+    errors = []
+    for g, label in enumerate(gt_labels.tolist()):
+        if g in pairs:
+            if labels[pairs[g]] != label:
+                errors.append((g, 'swap', label, int(labels[pairs[g]])))
+        elif _on(gt_boxes[g], label, nms_labels, nms_boxes):
+            errors.append((g, 'miss_nms', label, -1))
+        elif _on(gt_boxes[g], label, low_labels, low_boxes):
+            errors.append((g, 'miss_threshold', label, -1))
+        else:
+            errors.append((g, 'miss', label, -1))
+    return pairs, errors
+
+
 def explain_image(gt_labels: np.ndarray, gt_boxes: np.ndarray, labels: np.ndarray, boxes: np.ndarray,
                   low_labels: np.ndarray, low_boxes: np.ndarray, nms_labels: np.ndarray,
                   nms_boxes: np.ndarray) -> list[tuple[str, int, int]]:
     """Errors of one image as (kind, GT label, counted label); -1 where there is none. ``labels``/``boxes``: the
     counted boxes; ``low_*``: boxes kept by NMS but under their threshold; ``nms_*``: boxes over their threshold
     that NMS removed."""
-    pairs = _match(gt_boxes, boxes)
-    errors = []
-    for g, label in enumerate(gt_labels.tolist()):
-        if g in pairs:
-            if labels[pairs[g]] != label:
-                errors.append(('swap', label, int(labels[pairs[g]])))
-        elif _on(gt_boxes[g], label, nms_labels, nms_boxes):
-            errors.append(('miss_nms', label, -1))
-        elif _on(gt_boxes[g], label, low_labels, low_boxes):
-            errors.append(('miss_threshold', label, -1))
-        else:
-            errors.append(('miss', label, -1))
+    pairs, found = gt_errors(gt_labels, gt_boxes, labels, boxes, low_labels, low_boxes, nms_labels, nms_boxes)
+    errors = [e[1:] for e in found]
     taken = set(pairs.values())
     for j in range(len(labels)):
         if j not in taken:
@@ -95,10 +104,10 @@ def thresholds_of(policy: dict[str, Any], cfg: TaskConfig) -> tuple[np.ndarray, 
     return policy_vector(policy, cfg, STAGE)
 
 
-def breakdown(val: dict[str, Any], preds, thresholds: np.ndarray, nms_iou: float, rows: set[int]) -> dict:
+def image_parts(val: dict[str, Any], preds, thresholds: np.ndarray, nms_iou: float):
+    """For every image (by id): GT (labels, boxes), counted/low/nms (labels, boxes) and whether it counts right."""
     learned = len(thresholds)
     ids = sorted(i['id'] for i in val['images'])
-    level = {i['id']: i.get('level', '?') for i in val['images']}
     preds = preds.subset(np.isin(preds.image_id, ids) & (preds.label < learned))
     top1 = preds.top1_per_query()
     kept = dedup_detections(preds, nms_iou) if nms_iou else top1
@@ -120,11 +129,17 @@ def breakdown(val: dict[str, Any], preds, thresholds: np.ndarray, nms_iou: float
         return (np.array([c for c, _ in items], dtype=np.int64),
                 np.array([b for _, b in items], dtype=np.float64).reshape(-1, 4))
 
-    images = []
     for image_id in ids:
         g_labels, g_boxes = arrays(gt[image_id])
         parts = {k: arrays(by_image[image_id][k]) for k in ('counted', 'low', 'nms')}
         right = Counter(g_labels.tolist()) == Counter(parts['counted'][0].tolist())
+        yield image_id, (g_labels, g_boxes), parts, right
+
+
+def breakdown(val: dict[str, Any], preds, thresholds: np.ndarray, nms_iou: float, rows: set[int]) -> dict:
+    level = {i['id']: i.get('level', '?') for i in val['images']}
+    images = []
+    for image_id, (g_labels, g_boxes), parts, right in image_parts(val, preds, thresholds, nms_iou):
         errors = explain_image(g_labels, g_boxes, *parts['counted'], *parts['low'], *parts['nms'])
         images.append({'id': image_id, 'level': level[image_id], 'right': right, 'objects': len(g_labels),
                        'errors': [list(e) for e in errors]})
