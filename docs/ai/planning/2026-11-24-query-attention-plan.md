@@ -74,7 +74,7 @@ Như bản 1: cờ kiểu `pdp/main.py` (mã đứng đầu help), lỗi cấu h
 | G0-SAM | Nhãn Val-B | ✅ `.../relearn-fix-v2/inputs/val_b/val_full.json`, md5 `9ead40f5…` trùng `_phan_tich/data/relearn/meta/val_b.json`. 2897 ảnh, 35582 vật |
 | G0-SAM | Ảnh Val-B | ✅ `../data/archive/val2019/` (ảnh gốc 1847×1847, cùng hệ tọa độ với nhãn) |
 | G0-SAM | Trọng số SAM | ✅ `../AutoCheckout-CL/sam2.1_b.pt`, `sam2.1_l.pt` |
-| G0-SAM | `ultralytics` | ❌ Chưa cài ở môi trường nào trên Mac (F-Q13) |
+| G0-SAM | `ultralytics` | ✅ (25/11) `/tmp/venv-sam`: `ultralytics==8.4.218 --no-deps` + file `.pth` trỏ vào site-packages của `../AutoCheckout-CL/.venv` (torch 2.2.2, opencv, pycocotools), khỏi tải lại torch qua mạng chậm. **MPS cho mask sai** (torch 2.2.2: 0-1 mask/ảnh, box 600×600 ra mask 1,9 triệu px), **phải chạy `--device cpu`**: khoảng 26,5 s/ảnh, 11 mask/ảnh. Thử 5 ảnh: recall 2/2 vật `miss`, 19/19 vật đối chứng |
 | Kiểm lại đầu vào | `python -m tools.error_breakdown` trên 4 file trên (chạy trong `AutoCheckout-CL-perf`, venv `../AutoCheckout-CL/.venv`, nạp `autocheckout` của repo perf) | ✅ **Khớp từng số với r4**: cAcc 0,6828; swap 564; miss_nms 85; miss_threshold 246; miss 297; extra 6/165/43. **258 ảnh** có ít nhất một vật `miss` |
 | Baseline EXP-E1 | `results/experiments/E1/metrics_cl_{val,test}.json`, `metrics_count_test*.json`; `results/experiments/FSA/...` | ✅ Còn metrics. ❌ Không còn dự đoán, checkpoint (F-Q12) |
 
