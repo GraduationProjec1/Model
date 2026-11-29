@@ -246,7 +246,7 @@ case "$TASK" in
             step B3 env R3_FREEZE_DATA=real bash scripts/run_al.sh al_margin_k_B500_r3_freeze
         fi
         ;;
-    attn_e1|attn_e2|attn_e3|attn_e4|attn_e5|attn_m1|n3_e|n2_e|r4_all_g3|r4_res800|r4_lora)
+    attn_e1|attn_e2|attn_e3|attn_e4|attn_e5|attn_m1|n3_e|n2_e|r4_all_g3|r4_res800|r4_lora|r4_lora_all_g3)
         # docs/ai/planning/2026-11-25-ke-hoach-chay.md, 2026-11-25-plan-B-C1.md: G0 (P1 trên GPU) rồi một lượt r4 với
         # E1 = A (prompt theo từng query), E2 = A + B (prompt hiệu chỉnh cross-attn), E3 = chỉ B,
         # E4 = A + C1 (K = 100 query đề xuất từ encoder), E5 = A + B + C1;
@@ -268,6 +268,7 @@ case "$TASK" in
             r4_all_g3) VS=al_margin_k_B500_r4_all_g3 ;;
             r4_res800) VS=al_margin_k_B500_r4_res800 ;;
             r4_lora) VS=al_margin_k_B500_r4_lora ;;
+            r4_lora_all_g3) VS=al_margin_k_B500_r4_lora_all_g3 ;;
         esac
         IMG_ROOT="$DATA_DIR/rpc"; [[ -d "$IMG_ROOT/val2019" ]] || IMG_ROOT="$DATA_DIR/archive"
         NEED=("$CAMP/plan.json" "$CAMP/stages/baseline.json" "$CAMP/stages/al_margin_k_B500_r3_real.json" "$R3"
@@ -370,6 +371,74 @@ sys.exit(abs(a - b) > 1e-9)' "$SCORED/n0_r4_replay.json" "$SCORED/al_margin_k_B5
         echo ">> M6.2 RoI-Refine: suy luận query mập mờ + tìm chính sách trên calib + chấm Val-B..." | tee -a "$MAIN_LOG"
         step M6_ROI_EVAL python -m tools.roi_refine_eval --data "$DATA_DIR" --img-root "$IMG_ROOT" \
             --logits "$LOGITS" --checkpoint "$ROI_OUT/roi_classifier.pth" --name "m6_roi_r4" --out "$ROI_OUT"
+        ;;
+    tier1_lora_roi)
+        # Nấc 1 (~15-20p, 0h train): ghép r4_lora (69,45%, falls=0) + roi_classifier.pth đã train sẵn
+        CAMP="$REPO_DIR/data/training/update-model/relearn-fix-v2"
+        LORA_RUN="${LORA_RUN:-$CAMP/runs/EXP-FB-FT-al_margin_k_B500_r4_lora/task_5}"
+        ROI_CKPT="${ROI_CKPT:-$REPO_DIR/data/training/update-model/m6_roi/roi_classifier.pth}"
+        IMG_ROOT="$DATA_DIR/rpc"; [[ -d "$IMG_ROOT/val2019" ]] || IMG_ROOT="$DATA_DIR/archive"
+        for f in "$LORA_RUN/task_final.pth" "$LORA_RUN/run_info.json" "$ROI_CKPT" \
+                 "$DATA_DIR/eval/val_full.json" "$DATA_DIR/eval/val_task_5.json"; do
+            [[ -f "$f" ]] || { echo "[THIẾU] $f -> tải r4_lora + roi_classifier.pth trước khi chạy tier1_lora_roi" | tee -a "$MAIN_LOG"; exit 3; }
+        done
+        OUT_LOGITS="$CAMP/runs/N0-r4-lora-logits"
+        ROI_OUT="$REPO_DIR/data/training/update-model/tier1_lora_roi"
+        echo ">> Nấc 1: xuất logits_val.npz của r4_lora..." | tee -a "$MAIN_LOG"
+        step TIER1_DUMP python -m tools.predict_resolution --run-info "$LORA_RUN/run_info.json" \
+            --checkpoint "$LORA_RUN/task_final.pth" --resolution 0 --dump-logits --out "$OUT_LOGITS" \
+            --ann-dir "$DATA_DIR/eval" --img-root "$IMG_ROOT"
+        step TIER1_SCORE python -m tools.al_score --name n0_r4_lora_replay --pred "$OUT_LOGITS/task_5/pred_val.npz"
+        echo ">> Nấc 1: chạy M6.2 RoI-Refine trên r4_lora..." | tee -a "$MAIN_LOG"
+        step TIER1_ROI_EVAL python -m tools.roi_refine_eval --data "$DATA_DIR" --img-root "$IMG_ROOT" \
+            --logits "$OUT_LOGITS/task_5/logits_val.npz" --checkpoint "$ROI_CKPT" \
+            --name "m6_roi_r4_lora" --out "$ROI_OUT"
+        ;;
+    tier2_lora_all_g3)
+        # Nấc 2 (~3,5h): train r4_lora_all_g3 (LoRA r=8 + N2 KD + 200 hàng + g3) -> dump logits ->
+        # train roi_classifier_pool trên đủ 2.314 ảnh thật Val-A pool -> ghép RoI-Refine
+        CAMP="$REPO_DIR/data/training/update-model/relearn-fix-v2"
+        R3="$CAMP/runs/EXP-FB-FT-al_margin_k_B500_r3_real/task_5/task_final.pth"
+        IMG_ROOT="$DATA_DIR/rpc"; [[ -d "$IMG_ROOT/val2019" ]] || IMG_ROOT="$DATA_DIR/archive"
+        NEED=("$CAMP/plan.json" "$CAMP/stages/baseline.json" "$CAMP/stages/al_margin_k_B500_r3_real.json" "$R3"
+              "$CAMP/runs/EXP-FB-FT-al_margin_k_B500_r3_real/task_5/pred_val.npz"
+              "$DATA_DIR/relearn/active/selections/margin_k_B500_r3.json"
+              "$DATA_DIR/relearn/active/splits/val_a_split.json" "$DATA_DIR/relearn/variants/e1/train_task_5_fix.json"
+              "$DATA_DIR/relearn/variants/al_margin_k_B500_r3_real/train_rows.json" "$DATA_DIR/eval/val_full.json")
+        for f in "${NEED[@]}"; do
+            [[ -f "$f" ]] || { echo "[THIẾU] $f -> chạy scripts/install_r4.sh trước" | tee -a "$MAIN_LOG"; exit 3; }
+        done
+        [[ -d "$IMG_ROOT/val2019" ]] || { echo "[THIẾU] ảnh val2019" | tee -a "$MAIN_LOG"; exit 3; }
+        V="al_margin_k_B500_r4_lora_all_g3"
+        echo ">> Nấc 2 (G0): p1_check..." | tee -a "$MAIN_LOG"
+        step G0 python -m tools.p1_check --checkpoint "$R3" --val "$DATA_DIR/eval/val_full.json" --img-root "$IMG_ROOT" \
+            --split "$DATA_DIR/relearn/active/splits/val_a_split.json" --device cuda --out "$LOG_DIR/g0_p1_check"
+        REUSE="${REUSE_FEATURES:-1}"
+        [[ " ${FAILED_STEPS[*]:-} " == *" G0 "* ]] && REUSE=0
+        echo ">> Nấc 2: train $V (REUSE_FEATURES=$REUSE)..." | tee -a "$MAIN_LOG"
+        step TIER2_TRAIN env REUSE_FEATURES="$REUSE" bash scripts/run_al.sh "$V"
+        step TIER2_ROBUST python -m tools.al_score --name "${V}_robust" \
+            --pred "$CAMP/runs/EXP-FB-FT-$V/task_5/pred_val.npz" --robust-calib
+        step TIER2_BREAKDOWN python -m tools.error_breakdown --val "$CAMP/inputs/val_b/val_full.json" \
+            --pred "$CAMP/runs/EXP-FB-FT-$V/task_5/pred_val.npz" --policy "$DATA_DIR/relearn/active/scored/$V.json" \
+            --task-config configs/relearn/task_config_relearn.json --rows "$CAMP/inputs/$V/train_rows.json" \
+            --out "$REPO_DIR/data/training/update-model/error_breakdown_$V"
+        RUN_DIR="$CAMP/runs/EXP-FB-FT-$V/task_5"
+        OUT_LOGITS="$CAMP/runs/N0-r4-lora-all-g3-logits"
+        ROI_OUT="$REPO_DIR/data/training/update-model/tier2_lora_all_g3_roi"
+        step TIER2_DUMP python -m tools.predict_resolution --run-info "$RUN_DIR/run_info.json" \
+            --checkpoint "$RUN_DIR/task_final.pth" --resolution 0 --dump-logits --out "$OUT_LOGITS" \
+            --ann-dir "$DATA_DIR/eval" --img-root "$IMG_ROOT"
+        step TIER2_ROI_TRAIN python -m tools.roi_refine_train --data "$DATA_DIR" --img-root "$IMG_ROOT" \
+            --selection "" --arch "${ROI_ARCH:-convnext_tiny}" --epochs "${ROI_EPOCHS:-12}" \
+            --batch-size "${ROI_BATCH:-64}" --out "$ROI_OUT"
+        step TIER2_ROI_EVAL python -m tools.roi_refine_eval --data "$DATA_DIR" --img-root "$IMG_ROOT" \
+            --logits "$OUT_LOGITS/task_5/logits_val.npz" --checkpoint "$ROI_OUT/roi_classifier.pth" \
+            --name "m6_roi_r4_lora_all_g3_pool" --out "$ROI_OUT"
+        ;;
+    tier3_decoupled_cl)
+        # Nấc 3 (~2h): Decoupled CL (Class-agnostic RT-DETR @ 960px + Continual Recognizer 5 task)
+        step TIER3_DECOUPLED bash "$REPO_DIR/scripts/train_decoupled_cl.sh"
         ;;
     al_dot2)
         echo ">> Chạy Active Learning đợt 2 (B=250, 850 + entropy)..." | tee -a "$MAIN_LOG"

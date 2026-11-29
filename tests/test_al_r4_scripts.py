@@ -359,6 +359,7 @@ def test_m6_roi_stops_when_logits_are_missing(tmp_path):
     ('r4_all_g3', 'al_margin_k_B500_r4_all_g3'),
     ('r4_res800', 'al_margin_k_B500_r4_res800'),
     ('r4_lora', 'al_margin_k_B500_r4_lora'),
+    ('r4_lora_all_g3', 'al_margin_k_B500_r4_lora_all_g3'),
 ])
 def test_new_r4_upgrade_tasks_wire_through_vast_train_and_sync(tmp_path, task, variant):
     result, metadata = _vast(tmp_path, task)
@@ -367,3 +368,54 @@ def test_new_r4_upgrade_tasks_wire_through_vast_train_and_sync(tmp_path, task, v
     assert _steps(tmp_path) == [f'run_al {variant} REUSE_FEATURES=1']
     assert any(f'--name {variant}_robust' in c and '--robust-calib' in c for c in _calls(tmp_path, 'tools.al_score'))
     assert 'Exit Code: 0' in metadata.read_text()
+
+
+LORA_RUN = 'data/training/update-model/relearn-fix-v2/runs/EXP-FB-FT-al_margin_k_B500_r4_lora/task_5'
+TIER1_FILES = (
+    f'{LORA_RUN}/task_final.pth',
+    f'{LORA_RUN}/run_info.json',
+    'data/training/update-model/m6_roi/roi_classifier.pth',
+    '../data/eval/val_task_5.json',
+)
+
+
+def test_tier1_lora_roi_dumps_logits_scores_and_runs_roi_eval(tmp_path):
+    result, metadata = _vast(tmp_path, 'tier1_lora_roi', files=TIER1_FILES)
+    assert result.returncode == 0, result.stdout + result.stderr
+    [pred] = _calls(tmp_path, 'tools.predict_resolution')
+    assert '--dump-logits' in pred and LORA_RUN in pred
+    [score] = _calls(tmp_path, 'tools.al_score')
+    assert '--name n0_r4_lora_replay' in score
+    [roi] = _calls(tmp_path, 'tools.roi_refine_eval')
+    assert '--name m6_roi_r4_lora' in roi and 'roi_classifier.pth' in roi
+    assert 'Exit Code: 0' in metadata.read_text()
+
+
+def test_tier1_lora_roi_stops_when_roi_checkpoint_missing(tmp_path):
+    result, _ = _vast(tmp_path, 'tier1_lora_roi', files=TIER1_FILES[:2])
+    assert result.returncode == 3
+    assert not _calls(tmp_path, 'tools.predict_resolution')
+
+
+def test_tier2_lora_all_g3_trains_dumps_trains_full_pool_roi_and_evaluates(tmp_path):
+    result, metadata = _vast(tmp_path, 'tier2_lora_all_g3')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _steps(tmp_path) == ['run_al al_margin_k_B500_r4_lora_all_g3 REUSE_FEATURES=1']
+    [pred] = _calls(tmp_path, 'tools.predict_resolution')
+    assert '--dump-logits' in pred and 'al_margin_k_B500_r4_lora_all_g3' in pred
+    [train_roi] = _calls(tmp_path, 'tools.roi_refine_train')
+    assert '--selection ' in train_roi and 'margin_k_B500_r3' not in train_roi
+    [eval_roi] = _calls(tmp_path, 'tools.roi_refine_eval')
+    assert '--name m6_roi_r4_lora_all_g3_pool' in eval_roi
+    assert 'Exit Code: 0' in metadata.read_text()
+
+
+def test_tier3_decoupled_cl_invokes_train_decoupled_script(tmp_path):
+    repo = _repo(tmp_path, 'vast_train_and_sync.sh')
+    (repo / 'scripts/train_decoupled_cl.sh').write_text('#!/bin/bash\necho "decoupled_cl_called" >> "$CALLS"\nexit 0\n')
+    (repo / 'scripts/train_decoupled_cl.sh').chmod(0o755)
+    env = _env(tmp_path, repo, SKIP_MD5='1', AUTO_DESTROY='0', SYNC_EVERY_MIN='0')
+    result = subprocess.run(['bash', str(repo / 'scripts/vast_train_and_sync.sh'), 'tier3_decoupled_cl'],
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'decoupled_cl_called' in (tmp_path / 'calls.txt').read_text()

@@ -76,7 +76,10 @@ R4_TAGS = {'pq': {'per_query_prompt': 1},
            'all_g3': {'group_neg_weight': 3.0, 'train_rows': 'all'},
            'res800': {'resolution': 800, 'allow_resolution_change': 1, 'batch_size': 4},
            'lora': {'decoder_lora_rank': 8, 'decoder_lora_alpha': 16.0, 'logit_kd': 1.0,
-                    'new_params_extra': 'lora_A,lora_B'}}
+                    'new_params_extra': 'lora_A,lora_B'},
+           'lora_all_g3': {'decoder_lora_rank': 8, 'decoder_lora_alpha': 16.0, 'logit_kd': 1.0,
+                           'group_neg_weight': 3.0, 'train_rows': 'all',
+                           'new_params_extra': 'lora_A,lora_B'}}
 VARIANTS.update({f'r4_{tag}': {**VARIANTS['r4'], **recipe} for tag, recipe in R4_TAGS.items()})
 R4_FROM = 'real'
 TRAIN_SEED = 0
