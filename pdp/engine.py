@@ -22,13 +22,16 @@ from models.image_processing_deformable_detr import DeformableDetrImageProcessor
 from models.configuration_deformable_detr import DeformableDetrConfig
 from models.modeling_deformable_detr import DeformableDetrForObjectDetection
 from ppg import prototype_matrix, select_candidates, select_pseudo_labels
+import proto_margin
 from inference import predict_batch
+from two_pass import prompted_outputs
 from checkpointing import record_epoch
 import runtime
 from autocheckout.io import save_json
 from autocheckout.model_acceptance import now
+from autocheckout.taskcfg import TaskConfig
 
-PRIOR_PROB = 0.01  # focal-loss prior of the classifier (Deformable DETR / RetinaNet)
+PRIOR_PROB = 0.01
 
 
 def classifier_from_checkpoint(repo_name, num_labels):
@@ -37,6 +40,106 @@ def classifier_from_checkpoint(repo_name, num_labels):
 		return False
 	from models.configuration_deformable_detr import DeformableDetrConfig as Config
 	return Config.from_pretrained(repo_name).num_labels == num_labels
+
+
+def backbone_training_reason(model, args):
+	"""P1: why a backbone parameter would train in some task of this run, or None when it stays frozen.
+
+	Mirrors the freezing of local_trainer.resume(): a parameter is frozen when a part of its name is in --freeze,
+	unless (from task 2 on) a part is in --tune_after_task1 (M5)."""
+	freeze = set(args.freeze.split(',')) if args.freeze else set()
+	tune = set(args.tune_after_task1.split(',')) if args.tune_after_task1 else set()
+	later_tasks = args.n_tasks > 1 or args.start_task > 1
+	for name, _ in model.named_parameters():
+		parts = set(name.split('.'))
+		if 'backbone' not in parts:
+			continue
+		if not parts & freeze:
+			return f'{name} trains (--freeze {args.freeze!r})'
+		if later_tasks and parts & tune:
+			return f'{name} trains from task 2 on (--tune_after_task1 {args.tune_after_task1!r})'
+	return None
+
+
+def pseudo_cache_enabled(args):
+	"""P2: whether the teacher pseudo-labels are cached by image_id (--cache_pseudo). They only repeat across epochs
+	when the image, the teacher and the targets do: not with --augment, nor with --feature_kd or --logit_kd (which need
+	the teacher's outputs every step), nor with the original pseudo-labelling (--ppg_legacy)."""
+	if args.cache_pseudo == '0':
+		return False
+	checks = (('--augment', args.augment), ('--feature_kd', args.feature_kd > 0), ('--ppg_legacy', args.ppg_legacy),
+			  ('--logit_kd', getattr(args, 'logit_kd', 0) > 0))
+	blockers = [flag for flag, on in checks if on]
+	if blockers and args.cache_pseudo == '1':
+		raise ValueError(f'--cache_pseudo 1 cannot be used with {", ".join(blockers)}; use auto or 0')
+	state = f'off ({", ".join(blockers)})' if blockers else 'on'
+	print(f'P2: pseudo-label cache {state} (--cache_pseudo {args.cache_pseudo})', file=args.log_file)
+	return not blockers
+
+
+def needs_teacher(args, task_id: int) -> bool:
+	"""Whether training ``task_id`` requires a frozen teacher (for pseudo-labels, feature KD, or logit KD)."""
+	if task_id <= 1 or getattr(args, 'joint', False):
+		return False
+	return (
+		getattr(args, 'pseudo', 'ppg') != 'none'
+		or getattr(args, 'logit_kd', 0) > 0
+		or getattr(args, 'feature_kd', 0) > 0
+	)
+
+
+def validate_logit_kd(args):
+	"""N2: --logit_kd and --logit_kd_box are weights (>= 0), --logit_kd_topk at least one query."""
+	if getattr(args, 'logit_kd', 0) < 0 or getattr(args, 'logit_kd_box', 0) < 0:
+		raise ValueError('--logit_kd and --logit_kd_box must be >= 0')
+	if getattr(args, 'logit_kd_topk', 10) < 1:
+		raise ValueError(f'--logit_kd_topk must be >= 1, got {args.logit_kd_topk}')
+
+
+def select_kd_queries(teacher_logits, seen_old, topk):
+	"""N2 (ERD): [B, Q] bool, the queries whose best earlier-class teacher score is above mean + std of the image,
+	at most topk per image (the most confident)."""
+	best = teacher_logits[..., :seen_old].sigmoid().max(dim=-1).values
+	above = best > best.mean(dim=1, keepdim=True) + best.std(dim=1, keepdim=True)
+	top = torch.zeros_like(above)
+	top.scatter_(1, best.topk(min(topk, best.shape[1]), dim=1).indices, True)
+	return above & top
+
+
+def logit_kd_loss(student_logits, teacher_logits, mask, seen_old):
+	"""N2: BCE of the student logits of the selected queries against the teacher scores, earlier classes only,
+	averaged over the selected queries and classes (0 when none is selected)."""
+	if not mask.any():
+		return student_logits.sum() * 0
+	return F.binary_cross_entropy_with_logits(student_logits[mask][:, :seen_old],
+											  teacher_logits[mask][:, :seen_old].sigmoid())
+
+
+def box_kd_loss(student_boxes, teacher_boxes, mask):
+	"""N2: L1 between the student and teacher boxes of the selected queries (0 when none is selected)."""
+	if not mask.any():
+		return student_boxes.sum() * 0
+	return F.l1_loss(student_boxes[mask], teacher_boxes[mask])
+
+
+def same_group_matrix(args):
+	"""N3 (--group_neg_weight): [n_classes, n_classes] bool, True where two different classes share a supercategory
+	in --task_config (classes without one are in no group); None when the flag is off (1.0)."""
+	weight = getattr(args, 'group_neg_weight', 1.0)
+	if weight < 1:
+		raise ValueError(f'--group_neg_weight must be >= 1 (1 = off), got {weight}')
+	if weight == 1:
+		return None
+	if not args.task_config:
+		raise ValueError('--group_neg_weight needs --task_config (the supercategory of each class)')
+	cfg = TaskConfig.load(args.task_config)
+	names = [None] * args.n_classes
+	for task in cfg.tasks:
+		for c in task.classes:
+			names[c.label] = c.supercategory
+	same = torch.tensor([[a is not None and a == b for b in names] for a in names], dtype=torch.bool)
+	same.fill_diagonal_(False)
+	return same
 
 
 def frozen_row_mask(train_rows, n_classes, seen_classes):
@@ -57,7 +160,6 @@ def frozen_row_mask(train_rows, n_classes, seen_classes):
 	return frozen
 
 
-# I5: name components of the parameters shared by every task (besides the frozen backbone/encoder/decoder)
 SHARED_AFTER_TASK1 = ['input_proj', 'query_tf', 'query_position_embeddings', 'reference_points', 'level_embed', 'bbox_embed']
 
 class local_trainer(pl.LightningModule):
@@ -73,35 +175,42 @@ class local_trainer(pl.LightningModule):
 			args.bg_thres_topk = 5  
 
 		detr_config = runtime.model_config(args, DeformableDetrConfig)
-		detr_config.num_labels = args.n_classes #+ 1
+		detr_config.num_labels = args.n_classes
 		detr_config.PREV_INTRODUCED_CLS = args.task_map[task_id][1]
 		detr_config.CUR_INTRODUCED_CLS = args.task_map[task_id][2]
 		seen_classes = detr_config.PREV_INTRODUCED_CLS + detr_config.CUR_INTRODUCED_CLS
-		# F5: frozen copy of the previous task's model; not registered as a submodule (see set_teacher)
 		self.__dict__['teacher'] = None
-		self._old_prototypes = None  # F6: prototype matrix of the earlier classes, built on first use
-		#### prompt arguments
+		self._old_prototypes = None
+		validate_logit_kd(args)
+		self.use_pseudo_cache = pseudo_cache_enabled(args)
+		self.pseudo_cache = {}
+		self.pseudo_cache_hits = 0
 		detr_config.use_prompts = args.use_prompts
 		detr_config.n_tasks = args.n_tasks
 		detr_config.num_prompts = args.num_prompts
 		detr_config.prompt_len = args.prompt_len
 		detr_config.local_query = args.local_query
+		detr_config.per_query_prompt = getattr(args, 'per_query_prompt', 0)
+		detr_config.prompt_cross_attn = getattr(args, 'prompt_cross_attn', 0)
+		detr_config.xattn_alpha_max = getattr(args, 'xattn_alpha_max', 0.5)
+		detr_config.query_proposals = getattr(args, 'query_proposals', 0)
+		detr_config.lambda_prop = getattr(args, 'lambda_prop', 1.0)
+		detr_config.decoder_lora_rank = getattr(args, 'decoder_lora_rank', 0)
+		detr_config.decoder_lora_alpha = getattr(args, 'decoder_lora_alpha', 16.0)
 		detr_config.task_num_classes = args.task_num_classes
 		detr_config.use_shared_pool = args.use_shared
 		detr_config.use_private_pool = args.use_private
-		detr_config.tune_old_private = bool(getattr(args, 'tune_old_private', 0))  # round 3, off by default
+		detr_config.tune_old_private = bool(getattr(args, 'tune_old_private', 0))
 
-		self.invalid_cls_logits = list(range(seen_classes, args.n_classes-1)) #unknown class indx will not be included in the invalid class range
+		self.invalid_cls_logits = list(range(seen_classes, args.n_classes-1))
 		self.seen_classes = seen_classes
 
 		self.model, self.loading_report = runtime.build_model(args, detr_config, DeformableDetrForObjectDetection)
+		self.model.same_group = same_group_matrix(args)
+		self.model.group_neg_weight = getattr(args, 'group_neg_weight', 1.0)
 		self.processor = getattr(args, '_processor', None) or runtime.processor(args, DeformableDetrImageProcessor)
 		self.runtime = runtime.runtime_record(args, self.model, self.processor)
 
-		# F13: Hugging Face's weight initialisation (post_init, and the re-initialisation of the classifier
-		# when the class count differs from the checkpoint) zeroes the classifier bias, overriding the
-		# focal-loss prior set in DeformableDetrForObjectDetection.__init__: every class then starts at
-		# p = 0.5 on every query. Restore the prior unless the classifier comes from the checkpoint.
 		if args.prior_init_classifier and not self.loading_report['classifier_loaded']:
 			for head in self.model.class_embed:
 				nn.init.constant_(head.bias, -math.log((1 - PRIOR_PROB) / PRIOR_PROB))
@@ -160,28 +269,58 @@ class local_trainer(pl.LightningModule):
 		if self.args.use_prompts:
 			teacher.model.prompts.set_task_id(self.task_id - 2)
 		self.__dict__['teacher'] = teacher
+		self.pseudo_cache = {}
+
+	def margin_anchors(self):
+		"""M1: anchors of the seen classes, fixed for the whole run (a snapshot: the prototypes that the last epoch
+		updates are not used), and the anchor row of each class."""
+		seen = self.seen_classes
+		if self.args.proto_anchor == 'class_embed':
+			rows = self.model.class_embed[-1].weight
+			vectors, valid = {c: rows[c] for c in range(seen)}, list(range(seen))
+		else:
+			vectors = self.class_prototypes
+			valid = [c for c in range(seen) if self.class_cache_count.get(c, 0) > 0]
+		if not valid:
+			raise ValueError('--proto_margin_lambda > 0 needs class prototypes in the checkpoint (none of the '
+							 f'{seen} seen classes has one); use --proto_anchor class_embed')
+		anchors, slot = proto_margin.anchor_matrix(vectors, valid, seen)
+		print(f'M1: {len(valid)}/{seen} classes anchored ({self.args.proto_anchor})', file=self.args.log_file)
+		return anchors.to(self.device), slot.to(self.device)
+
+	def prototype_margin_loss(self, outputs, labels):
+		"""M1: margin loss of the decoder output of the queries the matcher pairs with a ground truth."""
+		anchors, slot = self._margin_anchors
+		without_aux = {k: v for k, v in outputs.items() if k not in ('auxiliary_outputs', 'enc_outputs')}
+		with torch.no_grad():
+			indices = self.model.matcher(without_aux, labels)
+		features = torch.cat([outputs.last_hidden_state[b, q] for b, (q, _) in enumerate(indices)])
+		classes = torch.cat([labels[b]['class_labels'][t.to(labels[b]['class_labels'].device)]
+							 for b, (_, t) in enumerate(indices)])
+		return proto_margin.margin_loss(features, classes, anchors, slot, margin=self.args.proto_margin,
+										temp=self.args.proto_temp, topk=self.args.proto_topk)
 
 	def on_fit_start(self):
 		if self.teacher is not None:
 			self.teacher.to(self.device)
 		self._old_prototypes = None
-		if self.frozen_rows is not None:  # the loaded values of the rows --train_rows keeps (I9)
+		self._margin_anchors = self.margin_anchors() if getattr(self.args, 'proto_margin_lambda', 0) > 0 else None
+		if self.frozen_rows is not None:
 			self._frozen_values = [(h.weight[self.frozen_rows.to(h.weight.device)].detach().clone(),
 									h.bias[self.frozen_rows.to(h.bias.device)].detach().clone())
 								   for h in self.model.class_embed]
 
 	@torch.no_grad()
-	def teacher_outputs(self, pixel_values, pixel_mask):
+	def teacher_outputs(self, pixel_values, pixel_mask, backbone_features=None):
 		"""Teacher inference as at evaluation time: a first pass gives the query, the second pass
 		uses the prompts (F5). --teacher_prompts 0 restores the original single pass without prompts."""
 		self.teacher_forward_calls = getattr(self, 'teacher_forward_calls', 0) + 1
 		self.teacher.eval()
-		outputs = self.teacher(pixel_values=pixel_values, pixel_mask=pixel_mask, train=False, task_id=self.task_id - 1)
-		if not (self.args.use_prompts and self.args.teacher_prompts):
-			return outputs
-		query = outputs.last_hidden_state if self.args.local_query else outputs.last_hidden_state.mean(dim=1)
-		return self.teacher(pixel_values=pixel_values, pixel_mask=pixel_mask, query=query, train=False,
-							task_id=self.task_id - 1)
+		return prompted_outputs(
+			self.teacher, pixel_values, pixel_mask,
+			use_prompts=bool(self.args.use_prompts and self.args.teacher_prompts),
+			local_query=self.args.local_query, reuse_features=bool(self.args.reuse_features),
+			backbone_features=backbone_features, first_task_id=self.task_id - 1, second_task_id=self.task_id - 1)
 
 	def update_class_cache(self, cls_idx, new_query):
 
@@ -206,8 +345,8 @@ class local_trainer(pl.LightningModule):
 		device = self.device
 
 		cache_on_device = [tensor.to(device, non_blocking=True) for tensor in cache]
-		cache_tensor = torch.stack(cache_on_device, dim=0)  # shape=[K, d_model]，K≤300
-		prototype = cache_tensor.mean(dim=0)  # shape=[d_model]
+		cache_tensor = torch.stack(cache_on_device, dim=0)
+		prototype = cache_tensor.mean(dim=0)
 		return prototype
 
 	def print_prototype_space_stats(self, prefix=""):
@@ -259,7 +398,6 @@ class local_trainer(pl.LightningModule):
 			
 			
 			if show_vectors and prototype_norm > 1e-8:
-				# 显示原型向量的前10个维度
 				vector_preview = prototype[:10].cpu().numpy() if prototype.is_cuda else prototype[:10].numpy()
 			
 			print("", file=getattr(self.args, 'log_file', None))
@@ -270,13 +408,11 @@ class local_trainer(pl.LightningModule):
 			return 0.0
 		
 		prototype = self.class_prototypes[cls_label]
-		# 检查原型是否为零向量（未初始化或无样本）
 		prototype_norm = torch.norm(prototype)
 		if prototype_norm < 1e-8:
 			return 0.0
 		prototype = prototype.to(feature.device)
 
-		# 计算余弦相似度
 		similarity = F.cosine_similarity(feature, prototype, dim=0)
 		return similarity.item()
    
@@ -347,23 +483,51 @@ class local_trainer(pl.LightningModule):
 
 	def add_pseudo_labels(self, teacher_outputs, labels):
 		"""Append pseudo-labels of earlier classes to each image's targets (PPG, fix F6; see ppg.py)."""
+		pseudo = local_trainer.compute_pseudo_labels(self, teacher_outputs, labels)
+		return local_trainer.attach_pseudo_labels(self, labels, pseudo)
+
+	def compute_pseudo_labels(self, teacher_outputs, labels):
+		"""PPG pseudo-labels of each image as (boxes, labels); does not change ``labels`` (P2 caches them)."""
 		prev = self.PREV_INTRODUCED_CLS
 		scores, cand_labels, queries, boxes = select_candidates(
 			teacher_outputs.logits, teacher_outputs.pred_boxes, prev, self.args.pseudo_topk)
 		if self._old_prototypes is None:
 			self._old_prototypes = prototype_matrix(self.class_prototypes, prev, self.device)
 		prototypes, valid = self._old_prototypes
+		pseudo = []
 		for i, target in enumerate(labels):
 			features = teacher_outputs.last_hidden_state[i, queries[i]]
-			new_boxes, new_labels = select_pseudo_labels(
+			pseudo.append(select_pseudo_labels(
 				scores[i], cand_labels[i], boxes[i], features, prototypes, valid, mode=self.args.pseudo,
 				tau_high=self.args.pseudo_thresh_high, tau_low=self.args.pseudo_thresh_low,
 				sim_thresh=self.args.prototype_sim_thresh, nearest_prototype=bool(self.args.prototype_nearest),
-				gt_boxes=target['boxes'], gt_iou=self.args.pseudo_gt_iou, dedup_iou=self.args.pseudo_dedup_iou)
+				gt_boxes=target['boxes'], gt_iou=self.args.pseudo_gt_iou, dedup_iou=self.args.pseudo_dedup_iou))
+		return pseudo
+
+	def attach_pseudo_labels(self, labels, pseudo):
+		"""Append each image's pseudo-labels to its targets, in place as before P2, and return ``labels``."""
+		for target, (new_boxes, new_labels) in zip(labels, pseudo, strict=True):
 			target['class_labels'] = torch.cat([target['class_labels'], new_labels.to(target['class_labels'].dtype)])
 			target['boxes'] = torch.cat([target['boxes'], new_boxes.to(target['boxes'].dtype)])
 			self.ppg_pseudo_labels_total = getattr(self, 'ppg_pseudo_labels_total', 0) + len(new_labels)
 		return labels
+
+	def cached_pseudo_labels(self, labels, pixel_mask):
+		"""P2: the cached pseudo-labels of every image of the batch, or None (cache off, padding, or a miss).
+		Only batches without padding: padding depends on the other images of the batch."""
+		if not self.use_pseudo_cache or not bool(pixel_mask.all()):
+			return None
+		ids = [int(target['image_id']) for target in labels]
+		if not all(image_id in self.pseudo_cache for image_id in ids):
+			return None
+		self.pseudo_cache_hits += len(ids)
+		return [tuple(t.to(self.device) for t in self.pseudo_cache[image_id]) for image_id in ids]
+
+	def store_pseudo_labels(self, labels, pixel_mask, pseudo):
+		if self.use_pseudo_cache and bool(pixel_mask.all()):
+			for target, (boxes, classes) in zip(labels, pseudo, strict=True):
+				cached = (boxes.detach().cpu().clone(), classes.detach().cpu().clone())
+				self.pseudo_cache[int(target['image_id'])] = cached
 
 	def common_step(self, batch, batch_idx, return_outputs=None):
 		pixel_values = batch["pixel_values"].to(self.device)
@@ -371,14 +535,19 @@ class local_trainer(pl.LightningModule):
 		labels = [{k: v.to(self.device) for k, v in t.items()} for t in batch["labels"]]
 		orig_target_sizes = torch.stack([target["orig_size"] for target in labels], dim=0)
 
-		# F5: the teacher is built once, before training, from the weights of the previous task
-		# (see set_teacher); the original loaded a hard-coded checkpoint07.pth at the first step and
-		# silently disabled distillation and pseudo-labelling when that file was missing.
+		backbone_features = self.shared_backbone_features(pixel_values, pixel_mask)
+		shared = {} if backbone_features is None else {'backbone_features': backbone_features}
+
 		old_model_outputs = None
+		use_pseudo = getattr(self.args, 'pseudo', 'ppg') != 'none'
 		if (not self.eval_mode and self.task_id > 1 and self.teacher is not None and
 			hasattr(self.args, 'use_distillation') and self.args.use_distillation):
-			old_model_outputs = self.teacher_outputs(pixel_values, pixel_mask)
-		if old_model_outputs is not None:
+			pseudo = self.cached_pseudo_labels(labels, pixel_mask) if use_pseudo else None
+			if pseudo is None:
+				old_model_outputs = self.teacher_outputs(pixel_values, pixel_mask, **shared)
+			else:
+				labels = self.attach_pseudo_labels(labels, pseudo)
+		if old_model_outputs is not None and use_pseudo:
 			if self.args.ppg_legacy:
 				old_results = self.processor.post_process(
 					old_model_outputs,
@@ -387,18 +556,23 @@ class local_trainer(pl.LightningModule):
 				)
 				labels = self.generate_old_class_pseudo_labels(old_results, labels, old_model_outputs)
 			else:
-				labels = self.add_pseudo_labels(old_model_outputs, labels)
+				pseudo = self.compute_pseudo_labels(old_model_outputs, labels)
+				self.store_pseudo_labels(labels, pixel_mask, pseudo)
+				labels = self.attach_pseudo_labels(labels, pseudo)
 		if self.args.use_prompts:
 			with torch.no_grad():
 
-				outputs = self.model(pixel_values=pixel_values, pixel_mask=pixel_mask, labels=labels,  train=False, task_id=self.task_id)
+				outputs = self.model(
+					pixel_values=pixel_values, pixel_mask=pixel_mask, labels=None if shared else labels,
+					train=False, task_id=self.task_id, **shared)
 
-				if not self.args.local_query:
+				if getattr(self.args, 'per_query_prompt', 0):
+					query = outputs.last_hidden_state
+				elif not self.args.local_query:
 					query = outputs.last_hidden_state.mean(dim=1)
 				else:
 					query = outputs.last_hidden_state
 					outputs_without_aux = {k: v for k, v in outputs.items() if k != "auxiliary_outputs" and k != "enc_outputs"}
-					# Retrieve the matching between the outputs of the last layer and the targets
 					indices = self.model.matcher(outputs_without_aux, labels)
 					
 					one_hot_proposals = torch.zeros((len(labels),300)).to(self.device)
@@ -410,8 +584,6 @@ class local_trainer(pl.LightningModule):
 					results = self.processor.post_process(outputs, target_sizes=orig_target_sizes, bg_thres_topk=self.args.bg_thres_topk)
 
 			if self.args.local_query:
-				# F4: L_Q is computed outside no_grad so that it trains query_tf; only the forward pass
-				# producing the query is gradient-free. --query_loss_grad 0 restores the original.
 				with torch.set_grad_enabled(torch.is_grad_enabled() and bool(self.args.query_loss_grad)):
 					query_wt = self.model.model.prompts.query_tf(query.view(query.shape[0],-1))
 					query_loss = F.cross_entropy(query_wt, one_hot_proposals)
@@ -419,7 +591,11 @@ class local_trainer(pl.LightningModule):
 		else:
 			query = None
 
-		outputs = self.model(pixel_values=pixel_values, pixel_mask=pixel_mask, labels=labels, query=query, train=True, task_id=self.task_id)
+		# C1: the second pass reuses the proposals of the first (same queries, same order for the per-query prompts)
+		given = getattr(outputs, 'proposal_boxes', None) if query is not None else None
+		outputs = self.model(
+			pixel_values=pixel_values, pixel_mask=pixel_mask, labels=labels, query=query, train=True,
+			task_id=self.task_id, proposals=given, **shared)
 
 		if self.training and hasattr(outputs, 'last_hidden_state'):
 			is_last_epoch = (self.current_epoch == self.args.epochs - 1) if hasattr(self.args, 'epochs') else False
@@ -427,18 +603,17 @@ class local_trainer(pl.LightningModule):
 			if self.update_prototypes_last_epoch_only and is_last_epoch:
 				self.batch_counter += 1
 				if self.batch_counter % self.prototype_update_frequency == 0:
-					query_vectors = outputs.last_hidden_state  # shape: [batch_size, num_queries, d_model]
+					query_vectors = outputs.last_hidden_state
 
 					outputs_without_aux = {k: v for k, v in outputs.items() if k not in ["auxiliary_outputs", "enc_outputs"]}
 					indices = self.model.matcher(outputs_without_aux, labels)
-					# F7: the paper builds prototypes from correctly classified objects only
 					pred_classes = outputs.logits[..., :self.seen_classes].argmax(dim=-1)
 
-					prototype_updates = {}  # {cls_label: [query_vectors]}
+					prototype_updates = {}
 					
 					for batch_idx, (pred_indices, target_indices) in enumerate(indices):
 						current_labels = labels[batch_idx]['class_labels']
-						current_query_vectors = query_vectors[batch_idx]  # [num_queries, d_model]
+						current_query_vectors = query_vectors[batch_idx]
 
 						for pred_idx, target_idx in zip(pred_indices, target_indices):
 							if target_idx < len(current_labels):
@@ -446,7 +621,7 @@ class local_trainer(pl.LightningModule):
 								correct = pred_classes[batch_idx, pred_idx].item() == cls_label
 								if (0 <= cls_label < self.total_classes and cls_label >= self.PREV_INTRODUCED_CLS
 										and (correct or not self.args.proto_correct_only)):
-									matched_query = current_query_vectors[pred_idx]  # [d_model]
+									matched_query = current_query_vectors[pred_idx]
 									if cls_label not in prototype_updates:
 										prototype_updates[cls_label] = []
 									prototype_updates[cls_label].append(matched_query)
@@ -464,17 +639,16 @@ class local_trainer(pl.LightningModule):
 
 				self.batch_counter += 1
 				if self.batch_counter % self.prototype_update_frequency == 0:
-					query_vectors = outputs.last_hidden_state  # shape: [batch_size, num_queries, d_model]
+					query_vectors = outputs.last_hidden_state
 
 					outputs_without_aux = {k: v for k, v in outputs.items() if k not in ["auxiliary_outputs", "enc_outputs"]}
 					indices = self.model.matcher(outputs_without_aux, labels)
-					# F7: the paper builds prototypes from correctly classified objects only
 					pred_classes = outputs.logits[..., :self.seen_classes].argmax(dim=-1)
-					prototype_updates = {}  # {cls_label: [query_vectors]}
+					prototype_updates = {}
 
 					for batch_idx, (pred_indices, target_indices) in enumerate(indices):
 						current_labels = labels[batch_idx]['class_labels']
-						current_query_vectors = query_vectors[batch_idx]  # [num_queries, d_model]
+						current_query_vectors = query_vectors[batch_idx]
 
 						for pred_idx, target_idx in zip(pred_indices, target_indices):
 							if target_idx < len(current_labels):
@@ -482,7 +656,7 @@ class local_trainer(pl.LightningModule):
 								correct = pred_classes[batch_idx, pred_idx].item() == cls_label
 								if (0 <= cls_label < self.total_classes and cls_label >= self.PREV_INTRODUCED_CLS
 										and (correct or not self.args.proto_correct_only)):
-									matched_query = current_query_vectors[pred_idx]  # [d_model]
+									matched_query = current_query_vectors[pred_idx]
 									if cls_label not in prototype_updates:
 										prototype_updates[cls_label] = []
 									prototype_updates[cls_label].append(matched_query)
@@ -497,21 +671,42 @@ class local_trainer(pl.LightningModule):
 		loss_dict = outputs.loss_dict
 
 		if (self.training and self.args.use_prompts and getattr(self.args, 'ddl_lambda', 0) > 0
-				and self.args.use_shared and self.args.use_private):  # L_DDL needs both pools
-			# F3: L_DDL was never applied in the original code (disabled flag, and the decoder
-			# discarded the loss returned by the prompt module).
+				and self.args.use_shared and self.args.use_private):
 			ddl_loss = self.model.model.prompts.ddl_loss_all_layers()
 			loss_dict['loss_ddl'] = ddl_loss
 			loss = loss + self.args.ddl_lambda * ddl_loss
 
-		if self.training and old_model_outputs is not None and self.args.feature_kd > 0:
-			# M5: keep the encoder output of the tuned features close to the teacher's (prompts act in the decoder
-			# only, so both encoders see the same input)
-			kd_loss = F.mse_loss(outputs.encoder_last_hidden_state, old_model_outputs.encoder_last_hidden_state)
-			loss_dict['loss_feature_kd'] = kd_loss
-			loss = loss + self.args.feature_kd * kd_loss
+		if self.training and getattr(self.args, 'proto_margin_lambda', 0) > 0:
+			proto_loss = self.prototype_margin_loss(outputs, labels)
+			loss_dict['loss_proto'] = proto_loss
+			loss = loss + self.args.proto_margin_lambda * proto_loss
 
-		if self.args.use_prompts and self.args.local_query:  # the query loss exists only with prompts
+		if self.training and self.args.feature_kd > 0:
+			if self.task_id > 1 and not getattr(self.args, 'joint', False) and old_model_outputs is None:
+				raise RuntimeError(
+					'--feature_kd > 0 on task_id > 1 requires a teacher (self.teacher is None or distillation off)'
+				)
+			if old_model_outputs is not None:
+				kd_loss = F.mse_loss(outputs.encoder_last_hidden_state, old_model_outputs.encoder_last_hidden_state)
+				loss_dict['loss_feature_kd'] = kd_loss
+				loss = loss + self.args.feature_kd * kd_loss
+
+		if self.training and getattr(self.args, 'logit_kd', 0) > 0:
+			if self.task_id > 1 and not getattr(self.args, 'joint', False) and old_model_outputs is None:
+				raise RuntimeError(
+					'--logit_kd > 0 on task_id > 1 requires a teacher (self.teacher is None or distillation off)'
+				)
+			if old_model_outputs is not None:
+				mask = select_kd_queries(old_model_outputs.logits, self.PREV_INTRODUCED_CLS, self.args.logit_kd_topk)
+				logit_kd = logit_kd_loss(outputs.logits, old_model_outputs.logits, mask, self.PREV_INTRODUCED_CLS)
+				loss_dict['loss_logit_kd'] = logit_kd
+				loss = loss + self.args.logit_kd * logit_kd
+				if self.args.logit_kd_box > 0:
+					box_kd = box_kd_loss(outputs.pred_boxes, old_model_outputs.pred_boxes, mask)
+					loss_dict['loss_box_kd'] = box_kd
+					loss = loss + self.args.logit_kd_box * box_kd
+
+		if self.args.use_prompts and self.args.local_query:
 			loss_dict['query_loss'] = query_loss
 
 			loss += self.args.lambda_query * query_loss
@@ -520,10 +715,9 @@ class local_trainer(pl.LightningModule):
 
 			if self.args.mask_gradients:
 				outputs.logits[:,:, self.invalid_cls_logits] = -10e10
-				outputs.logits = outputs.logits[:,:,:self.args.n_classes-1] #removing background class
+				outputs.logits = outputs.logits[:,:,:self.args.n_classes-1]
 		
-			# TODO: fix  processor.post_process_object_detection()
-			results = self.processor.post_process(outputs, target_sizes=orig_target_sizes) # convert outputs to COCO api
+			results = self.processor.post_process(outputs, target_sizes=orig_target_sizes)
 			res = {target['image_id'].item(): output for target, output in zip(labels, results)}
 			res = self.evaluator.prepare_for_coco_detection(res)
 		
@@ -531,10 +725,9 @@ class local_trainer(pl.LightningModule):
 
 		return loss, loss_dict
 	
-	def training_step(self, batch, batch_idx): # automatic training schedule
+	def training_step(self, batch, batch_idx):
 		loss, loss_dict = self.common_step(batch, batch_idx)
-		# logs metrics for each training_step
-		short_map = {'loss_ce':'ce','loss_giou':'giou','cardinality_error':'car','training_loss':'tr','loss_bbox':'bbox', 'query_loss':'QL', 'loss_ddl':'DDL', 'loss_feature_kd':'FKD'}
+		short_map = {'loss_ce':'ce','loss_giou':'giou','cardinality_error':'car','training_loss':'tr','loss_bbox':'bbox', 'query_loss':'QL', 'loss_ddl':'DDL', 'loss_feature_kd':'FKD', 'loss_prop':'PROP', 'loss_proto':'PROTO', 'loss_logit_kd':'LKD', 'loss_box_kd':'BKD'}
 		self.log("tr", loss, prog_bar=True)
 		for k,v in loss_dict.items():
 			self.log(short_map[k], v.item(), prog_bar=True)
@@ -560,9 +753,8 @@ class local_trainer(pl.LightningModule):
 			print(message, file=self.args.log_file)
 
 	def on_after_backward(self, *args):
-		# freeze gradients for the classifer weights that do not belong to current task
 		for i in range(len(self.model.class_embed)):
-			if self.frozen_rows is not None:  # --train_rows: every row outside the list
+			if self.frozen_rows is not None:
 				mask = self.frozen_rows.to(self.model.class_embed[i].weight.device)
 				self.model.class_embed[i].weight.grad[mask] = 0
 				self.model.class_embed[i].bias.grad[mask] = 0
@@ -573,8 +765,6 @@ class local_trainer(pl.LightningModule):
 
 	@torch.no_grad()
 	def on_train_batch_end(self, outputs, batch, batch_idx):
-		# --train_rows (I9): AdamW weight decay shrinks a row even with a zero gradient, so put the frozen rows
-		# back to the values they had when training started
 		if self._frozen_values is None:
 			return
 		for head, (weight, bias) in zip(self.model.class_embed, self._frozen_values):
@@ -586,11 +776,9 @@ class local_trainer(pl.LightningModule):
 			return False
 		return self.current_epoch == self.args.epochs - 1
 	def on_train_epoch_end(self):
-		# R1: the scheduler is stepped by Lightning (configure_optimizers), so it is saved and restored
-		# with resume checkpoints.
-		
-		# F8: no full checkpoint (0.5 GiB with optimizer state) every epoch any more; the task's
-		# final weights are written once by save_task_final().
+		prompts = getattr(self.model.model, 'prompts', None)
+		if prompts is not None and prompts.cross_attn:
+			print(f'B: epoch {self.current_epoch} {prompts.cross_attn_stats()}', file=self.args.log_file)
 
 		is_last_epoch = self.is_last_epoch()
 		if is_last_epoch:
@@ -612,13 +800,11 @@ class local_trainer(pl.LightningModule):
 			else:
 				self.coco_evaluator  = self.evaluator.coco_evaluator
 
-		# F9: validate the way the model is evaluated (two passes, learned classes only). The original
-		# went through common_step, i.e. ran the teacher and added pseudo-labels to the validation targets.
 		targets = batch['labels']
 		sizes = torch.stack([t['orig_size'] for t in targets]).to(self.device)
 		results = predict_batch(self.model, batch['pixel_values'].to(self.device), batch['pixel_mask'].to(self.device),
 								sizes, use_prompts=bool(self.args.use_prompts), local_query=bool(self.args.local_query),
-								seen_classes=self.seen_classes)
+								seen_classes=self.seen_classes, reuse_features=bool(self.args.reuse_features))
 		res = {t['image_id'].item(): r for t, r in zip(targets, results)}
 		self.coco_evaluator.update(self.evaluator.prepare_for_coco_detection(res))
 
@@ -648,8 +834,6 @@ class local_trainer(pl.LightningModule):
 		self.runtime.update(model_config=self.model.config.to_dict(), processor_config=self.processor.to_dict())
 		checkpoint['runtime'] = self.runtime
 		checkpoint['training_contract'] = runtime.training_contract(self.args)
-		# R1: the prototype memory is not a parameter; keep it in resume checkpoints (the teacher is not
-		# saved: it is rebuilt from the previous task's task_final.pth).
 		checkpoint['pdp_state'] = {
 			'class_query_cache': self.class_query_cache,
 			'class_prototypes': self.class_prototypes,
@@ -687,12 +871,32 @@ class local_trainer(pl.LightningModule):
 		os.replace(tmp_path, path)
 		print(f'Model saved to {path}', file=self.args.log_file)
 	
+	def migrated_state(self, state):
+		"""A checkpoint of a run without the new modules: A drops query_tf (no such module); B (D3 of
+		docs/ai/planning/2026-11-25-plan-B-C1.md) keeps the initial weights of the modules the checkpoint lacks, which
+		leave the outputs unchanged (W = 0). Any other missing weight still fails the strict load."""
+		if getattr(self.args, 'per_query_prompt', 0):
+			dropped = [k for k in state if '.prompts.query_tf.' in k]
+			if dropped:
+				print(f'A: --per_query_prompt 1 drops {len(dropped)} query_tf weights of the checkpoint: {dropped}',
+					  file=self.args.log_file)
+			state = {k: v for k, v in state.items() if k not in dropped}
+		prefixes = ['.prompts.xattn_'] if getattr(self.args, 'prompt_cross_attn', 0) else []
+		prefixes += ['.proposals.'] if getattr(self.args, 'query_proposals', 0) else []
+		prefixes += ['.lora_A', '.lora_B'] if getattr(self.args, 'decoder_lora_rank', 0) > 0 else []
+		current = self.model.state_dict()
+		added = [k for k in current if k not in state and any(p in k for p in prefixes)]
+		if added:
+			print(f'D3: the checkpoint has no {added}; they keep their initial values', file=self.args.log_file)
+		return {**state, **{k: current[k] for k in added}}
+
 	def resume(self, load_path=''):
 		print('\n Resuming model for task ', self.task_id, ' from : ',load_path, file=self.args.log_file)
 		if load_path:
 			checkpoint = torch.load(load_path, map_location='cpu')
 			runtime.validate_runtime(self.args, checkpoint.get('runtime'))
-			missing_keys, unexpected_keys = self.model.load_state_dict(checkpoint['model'], strict='runtime' in checkpoint)
+			missing_keys, unexpected_keys = self.model.load_state_dict(
+				self.migrated_state(checkpoint['model']), strict='runtime' in checkpoint)
 
 			if 'class_query_cache' in checkpoint:
 				self.class_query_cache = checkpoint['class_query_cache']
@@ -716,23 +920,42 @@ class local_trainer(pl.LightningModule):
 			
 			freeze = self.args.freeze.split(',')
 			if self.task_id > 1 and self.args.freeze_shared_after_task1:
-				# I5: parameters shared by all tasks and trained at lr_old could drift away from what
-				# earlier tasks rely on; freeze them from task 2 on.
 				freeze += SHARED_AFTER_TASK1
-			# M5: the features stay trainable after task 1, at lr_old (they are not new_params)
 			tune = self.args.tune_after_task1.split(',') if self.task_id > 1 and self.args.tune_after_task1 else []
 			for id, (name, params) in enumerate(self.model.named_parameters()):
 				params.requires_grad = True
 				flag = False
 				parts = name.split('.')
 				for n in parts:
-					if n in freeze and not set(parts) & set(tune):
+					if n in freeze and not set(parts) & set(tune) and not ({'lora_A', 'lora_B'} & set(parts)):
 						params.requires_grad = False
 						flag = True
 				if not flag:
 					print ('Trainable ..', name, "  Req grad .. ",params.requires_grad, file=self.args.log_file)
 			self.log_trainable_parameters()
-	
+		self.check_reuse_features()
+
+	def check_reuse_features(self):
+		"""P1: --reuse_features shares backbone features computed without gradient, so the backbone must stay frozen
+		in every task of the run. Checked when task 1 starts, not when a later task opens the backbone (M5).
+		Without prompts or teacher (FSA, NAIVE) there is nothing to share and the flag changes nothing."""
+		if not self.args.reuse_features or self.args.eval or self.args.predict_only:
+			return
+		if not (self.args.use_prompts or self.args.pseudo != 'none'):
+			print('P1: --reuse_features has no effect (no prompts, no teacher)', file=self.args.log_file)
+			return
+		reason = backbone_training_reason(self.model, self.args)
+		if reason:
+			raise ValueError(f'--reuse_features 1 needs a frozen backbone, but {reason}; run with --reuse_features 0')
+
+	def shared_backbone_features(self, pixel_values, pixel_mask):
+		"""P1: backbone output of the batch for the teacher and both student passes, or None when the flag is off
+		or nothing is shared. No gradient needed: check_reuse_features() made sure the backbone is frozen."""
+		if not (self.args.reuse_features and (self.args.use_prompts or self.teacher is not None)):
+			return None
+		with torch.no_grad():
+			return self.model.model.extract_features(pixel_values, pixel_mask)
+
 	def log_trainable_parameters(self):
 		"""F10: number of trained parameters per group and learning rate, written to the task log.
 
@@ -766,9 +989,6 @@ class local_trainer(pl.LightningModule):
 	def configure_optimizers(self):
 		new_params = self.args.new_params.split(',')
 
-		# B1: 'prompt' groups = new params at lr, the rest at lr_old (PDP); 'detr' groups = Deformable DETR
-		# fine-tuning (lr, backbone lr_backbone, sampling_offsets/reference_points lr x0.1). 'auto' keeps the
-		# original rule: prompt groups when a pretrained model is loaded.
 		groups = self.args.optim_groups if self.args.optim_groups != 'auto' else ('prompt' if self.args.repo_name else 'detr')
 		if groups == 'prompt':
 			param_dicts = [
@@ -833,12 +1053,10 @@ class Evaluator():
 		self.task_id = task_id
 		self.task_name = task_name
 
-		#if self.args.mask_gradients:
 		prev_intro_cls = PREV_INTRODUCED_CLS
 		curr_intro_cls = CUR_INTRODUCED_CLS
 		seen_classes = prev_intro_cls + curr_intro_cls
-		#self.invalid_cls_logits = list(range(seen_classes, self.args.n_classes-1)) #unknown class indx will not be included in the invalid class range
-		self.invalid_cls_logits = list(range(seen_classes, self.args.n_classes-1)) #unknown class indx will not be included in the invalid class range
+		self.invalid_cls_logits = list(range(seen_classes, self.args.n_classes-1))
 
 	def convert_to_xywh(self, boxes):
 		xmin, ymin, xmax, ymax = boxes.unbind(1)
@@ -903,9 +1121,7 @@ class Evaluator():
 	def plot_results(self, pil_img, ax, scores, labels, boxes):
 		COLORS = [[0.000, 0.447, 0.741], [0.850, 0.325, 0.098], [0.929, 0.694, 0.125],
 		[0.494, 0.184, 0.556], [0.466, 0.674, 0.188], [0.301, 0.745, 0.933]]
-		#plt.figure(figsize=(16,10))
 		ax.imshow(pil_img)
-		#ax = plt.gca()
 		colors = COLORS * 100
 		for score, label, (xmin, ymin, xmax, ymax),c  in zip(scores.tolist(), labels.tolist(), boxes.tolist(), colors):
 			ax.add_patch(plt.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
@@ -928,30 +1144,22 @@ class Evaluator():
 			
 			pixel_values = batch["pixel_values"].to(device)
 			pixel_mask = batch["pixel_mask"].to(device)
-			labels = [{k: v.to(device) for k, v in t.items()} for t in batch["labels"]] # these are in DETR format, resized + normalized
+			labels = [{k: v.to(device) for k, v in t.items()} for t in batch["labels"]]
 			orig_target_sizes = torch.stack([target["orig_size"] for target in labels], dim=0)
 		
-			if self.args.use_prompts:
-				# pdb.set_trace()
-				with torch.no_grad():
-					outputs = self.model(pixel_values=pixel_values, pixel_mask=pixel_mask, train=False, task_id=self.task_id)
-
-					if not self.args.local_query:
-						query = outputs.last_hidden_state.mean(dim=1)
-					else:
-						query = outputs.last_hidden_state
-			else:
-				query = None
-
-			outputs = self.model(pixel_values=pixel_values, pixel_mask=pixel_mask, query=query, train=False)
+			with torch.no_grad():
+				outputs = prompted_outputs(
+					self.model, pixel_values, pixel_mask, use_prompts=bool(self.args.use_prompts),
+					local_query=self.args.local_query, reuse_features=bool(self.args.reuse_features),
+					first_task_id=self.task_id if self.args.use_prompts else None)
 
 			if self.args.mask_gradients:
 				outputs.logits[:,:, self.invalid_cls_logits] = -10e10
-				outputs.logits = outputs.logits[:,:,:self.args.n_classes-1] #removing background class
+				outputs.logits = outputs.logits[:,:,:self.args.n_classes-1]
 	
 			
 			results = self.processor.post_process_object_detection(outputs, target_sizes=orig_target_sizes,
-															threshold=0) # convert outputs to COCO api
+															threshold=0)
 			res = {target['image_id'].item(): output for target, output in zip(labels, results)}
 			res = self.prepare_for_coco_detection(res)
 			coco_evaluator.update(res)
@@ -960,7 +1168,6 @@ class Evaluator():
 		coco_evaluator.accumulate()
 		coco_evaluator.summarize()
 
-		#if not self.local_trainer or self.local_trainer.trainer.global_rank == 0:
 		if self.local_eval:
 			self.print_coco_stats(epoch=args.epochs+1, stats=coco_evaluator.coco_eval[args.iou_types[0]].stats, print_count=1)
 		elif self.local_trainer.trainer.global_rank == 0:
@@ -968,7 +1175,6 @@ class Evaluator():
 
 		if args.viz:
 			image_ids = self.test_dataset.coco.getImgIds()
-			#print(image_ids[0:4])
 			for id in image_ids[0:self.args.num_imgs_viz]:
 				try:
 					self.vizualize()
@@ -989,7 +1195,6 @@ class Evaluator():
 
 		fig, ax = plt.subplots(1, 2, figsize=(14,6), dpi=220)
 
-		# plotting GT
 		annotations = test_dataset.coco.imgToAnns[image_id]
 		cats = test_dataset.coco.cats
 		id2label = {k: v['name'] for k,v in cats.items()}
@@ -1005,7 +1210,6 @@ class Evaluator():
 		ax[0].set_title('GT')
 		self.plot_results(image,ax=ax[0],scores=np.array(scores),labels=np.array(labels),boxes=np.array(boxes))
 
-		# plotting model's inference
 		inputs = self.processor(images=image, return_tensors="pt")
 		inputs['pixel_values'] = inputs['pixel_values'].to(device)
 		inputs['pixel_mask'] = inputs['pixel_mask'].to(device)
@@ -1026,9 +1230,8 @@ class Evaluator():
 
 		if self.args.mask_gradients:
 			outputs.logits[:,:, self.invalid_cls_logits] = -10e10
-			outputs.logits = outputs.logits[:,:,:self.args.n_classes-1] #removing background class
+			outputs.logits = outputs.logits[:,:,:self.args.n_classes-1]
 		
-		# let's only keep predictions with score > 0.3	
 		task = 'cur'
 		if len(self.args.task) > 1:
 			task = 'prev'

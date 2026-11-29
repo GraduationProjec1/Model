@@ -89,7 +89,7 @@ def test_native_runner_uses_val_only_calibration_then_saved_policy(tmp_path):
 
 def test_native_runner_reuses_an_existing_calibration_policy(tmp_path):
     policy = tmp_path / "locked.json"
-    policy.write_text("{}")  # the CLI validates content; shell only chooses which mode to call
+    policy.write_text("{}")
     result = run(tmp_path, config='source "$REPO/configs/exp/native/EXP-B2.sh"\n',
                  EVALUATE="1", CALIBRATION_POLICY=str(policy))
     assert result.returncode == 0, result.stderr
@@ -121,7 +121,7 @@ def test_full_syn_configs_follow_the_plan_table():
     assert pdp.repo_name == "/fixture/fsa/task_1/hf_model"
     assert pdp.pseudo_dedup_iou == pdp.pseudo_gt_iou == 0.5 and b2.pseudo_dedup_iou == b2.pseudo_gt_iou == 0
     differ = {k for k in vars(b2) if getattr(pdp, k) != getattr(b2, k)}
-    assert differ == {"train_img_dir", "repo_name", "pseudo_dedup_iou", "pseudo_gt_iou"}  # same TASK_DIR/TASK_CFG given
+    assert differ == {"train_img_dir", "repo_name", "pseudo_dedup_iou", "pseudo_gt_iou"}
     assert fsa.use_prompts == fsa.local_query == 0 and fsa.pseudo == "none" and fsa.freeze == ""
     assert fsa.optim_groups == "detr" and fsa.save_hf == 1 and fsa.select_best_epoch == 1
     assert fsa.repo_name == b2.repo_name and fsa.backbone_pretrained_file == b2.backbone_pretrained_file
@@ -150,3 +150,59 @@ def test_full_syn_rl_config_only_sets_the_class_count():
     _, pdp = resolved_args("EXP-FULL-SYN", FSA_HF="/fixture/fsa/task_1/hf_model")
     _, rl = resolved_args("EXP-FULL-SYN-RL", FSA_HF="/fixture/fsa/task_1/hf_model")
     assert {k for k in vars(pdp) if getattr(rl, k) != getattr(pdp, k)} == {"n_classes"} and rl.n_classes == 275
+
+
+def native_common_args(**env):
+    config = REPO_ROOT / "configs/exp/native/common.sh"
+    result = subprocess.run(
+        ["bash", "-ec", 'source "$CONFIG"; printf "%s\\0" "${ARGS[@]}"'],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "CONFIG": str(config), "REPO": str(REPO_ROOT), "BACKBONE": "resnet50",
+             "RAW_ROOT": "/fixture/raw", "RELEASE_ROOT": "/fixture/release", **env},
+    )
+    assert result.returncode == 0, result.stderr
+    return main_args(result.stdout.split("\0")[:-1])
+
+
+def test_native_common_keeps_reuse_and_cache_off_by_default(monkeypatch):
+    monkeypatch.delenv("REUSE_FEATURES", raising=False)
+    monkeypatch.delenv("CACHE_PSEUDO", raising=False)
+    args = native_common_args()
+    assert args.reuse_features == 0 and args.cache_pseudo == "0"
+
+
+def test_native_common_takes_reuse_and_cache_from_the_environment():
+    args = native_common_args(REUSE_FEATURES="1", CACHE_PSEUDO="auto")
+    assert args.reuse_features == 1 and args.cache_pseudo == "auto"
+
+
+def test_no_native_config_declares_reuse_or_cache_again():
+    """common.sh sets them once; a later --reuse_features/--cache_pseudo would silently override the environment."""
+    later = [p.name for p in (REPO_ROOT / "configs/exp/native").glob("*.sh")
+             if p.name != "common.sh" and ("--reuse_features" in p.read_text() or "--cache_pseudo" in p.read_text())]
+    assert later == []
+
+
+def test_native_common_keeps_per_query_prompt_off_by_default(monkeypatch):
+    monkeypatch.delenv("PER_QUERY_PROMPT", raising=False)
+    args = native_common_args()
+    assert args.per_query_prompt == 0 and args.local_query == 1
+
+
+def test_native_common_per_query_prompt_turns_local_query_off():
+    """A: query_tf and its loss L_Q only exist with --local_query 1, which --per_query_prompt 1 replaces."""
+    args = native_common_args(PER_QUERY_PROMPT="1")
+    assert args.per_query_prompt == 1 and args.local_query == 0
+
+
+def test_native_common_takes_prompt_cross_attn_from_the_environment(monkeypatch):
+    monkeypatch.delenv("PROMPT_XATTN", raising=False)
+    assert native_common_args().prompt_cross_attn == 0
+    assert native_common_args(PROMPT_XATTN="1").prompt_cross_attn == 1
+
+
+def test_native_common_takes_query_proposals_from_the_environment(monkeypatch):
+    monkeypatch.delenv("QUERY_PROPOSALS", raising=False)
+    assert native_common_args().query_proposals == 0
+    assert native_common_args(QUERY_PROPOSALS="100", PER_QUERY_PROMPT="1").query_proposals == 100
