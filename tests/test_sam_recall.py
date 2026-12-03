@@ -1,6 +1,6 @@
 import numpy as np
 
-from tools.sam_recall import filter_boxes, mask_box, recall, sample_ids
+from tools.sam_recall import filter_boxes, gate_verdict, mask_box, recall, sample_ids, wilson
 
 
 def test_mask_box_covers_the_mask_pixels():
@@ -36,3 +36,17 @@ def test_sample_ids_is_fixed_by_seed_and_sorted():
     assert first == sample_ids(ids, 10, seed=0)
     assert first == sorted(first) and len(set(first)) == 10
     assert sample_ids(ids, 500, seed=0) == ids
+
+
+def test_wilson_interval_brackets_the_proportion():
+    lo, hi = wilson(63, 90)
+    assert lo < 0.7 < hi and 0.59 < lo < 0.61 and 0.78 < hi < 0.80
+    assert wilson(0, 0) is None
+    assert wilson(10, 10)[1] == 1.0
+
+
+def test_gate_verdict_needs_the_whole_interval_on_one_side():
+    assert gate_verdict((0.75, 0.9)) == 'pass'
+    assert gate_verdict((0.5, 0.69)) == 'fail'
+    assert gate_verdict((0.6, 0.8)) == 'undecided'
+    assert gate_verdict(None) is None

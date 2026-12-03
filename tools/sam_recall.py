@@ -78,8 +78,27 @@ def segment(model_path: str, device: str | None, files: dict[int, Path], cache: 
         yield image_id, boxes * np.array([orig_w / mask_w, orig_h / mask_h] * 2), time.perf_counter() - start
 
 
+def wilson(found: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
+    """95% Wilson interval of a proportion; None when n == 0."""
+    if n == 0:
+        return None
+    p = found / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / (1 + z * z / n)
+    return round(centre - half, 4), round(centre + half, 4)
+
+
 def summarize(hits: list[bool]) -> dict[str, Any]:
-    return {'objects': len(hits), 'found': int(sum(hits)), 'recall': round(sum(hits) / len(hits), 4) if hits else None}
+    found = int(sum(hits))
+    return {'objects': len(hits), 'found': found, 'recall': round(found / len(hits), 4) if hits else None,
+            'ci95': wilson(found, len(hits))}
+
+
+def gate_verdict(ci: tuple[float, float] | None, gate: float = GATE) -> str | None:
+    """'pass' / 'fail' when the whole 95% interval is on one side of the gate, else 'undecided'."""
+    if ci is None:
+        return None
+    return 'pass' if ci[0] >= gate else 'fail' if ci[1] < gate else 'undecided'
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -91,6 +110,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     ap.add_argument('--device')
     ap.add_argument('--control', type=int, default=200)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--miss-images', type=int, help='a fixed random sample (--seed) of N images with a miss')
     ap.add_argument('--limit', type=int, help='only the first N images (smoke run)')
     ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args(argv)
@@ -101,6 +121,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     for o in load_json(args.miss)['objects']:
         if o['kind'] == 'miss':
             missed[o['image_id']].append(o['box_xyxy'])
+    if args.miss_images is not None:
+        missed = {i: missed[i] for i in sample_ids(list(missed), args.miss_images, args.seed)}
     control = sample_ids(list(images), args.control, args.seed)
     wanted = sorted(set(missed) | set(control))[: args.limit]
     files = {i: args.image_root / images[i]['file_name'] for i in wanted}
@@ -129,13 +151,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     control_hits = [bool(h) for i in wanted if i in control for h in recall(np.array(gt[i]), kept(i))]
     miss_summary = summarize(miss_hits)
     report = {'inputs': {'miss': str(args.miss), 'val': str(args.val), 'sam_model': args.sam_model,
-                         'control': args.control, 'seed': args.seed, 'limit': args.limit,
+                         'control': args.control, 'miss_images': args.miss_images, 'seed': args.seed,
+                         'limit': args.limit,
                          'area_frac': [MIN_FRAC, MAX_FRAC], 'match_iou': MATCH_IOU},
               'images': len(wanted), 'miss': miss_summary, 'control': summarize(control_hits),
               'masks_per_image': round(float(np.mean([len(cache[i]) for i in wanted])), 1) if wanted else None,
               'kept_per_image': round(float(np.mean([len(kept(i)) for i in wanted])), 1) if wanted else None,
               'seconds_per_image': round(float(np.mean(seconds)), 2) if seconds else None,
-              'gate': GATE, 'passed': None if args.limit else bool((miss_summary['recall'] or 0) >= GATE)}
+              'gate': GATE, 'passed': None if args.limit else bool((miss_summary['recall'] or 0) >= GATE),
+              'verdict': None if args.limit else gate_verdict(miss_summary['ci95'])}
     save_json(args.out / 'sam_recall.json', report, indent=1)
     return report
 
