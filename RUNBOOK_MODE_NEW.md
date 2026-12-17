@@ -191,6 +191,35 @@ Model task 6: `runs/EXP-NEW/task_6/task_final.pth` (+ `runtime.json`), ngưỡng
 `thresholds` (task_1..task_6), config `inputs/task_config.json` (251 lớp). Việc nạp vào backend (`slot_total`,
 `task_skus`, lọc nhãn khi `shop_must_filter_labels`) làm sau khi có kết quả.
 
+Từ 17/12 web nhận model qua **W&B Model Registry** (Kho model ở trang Phiên bản model), không chép tay vào `models/`.
+Muốn hồ sơ phiên bản có link tới lần train thì bật W&B lúc chạy bước 5 (`AC_WANDB_PROJECT=autocheckout` và
+`WANDB_API_KEY`); khi đó task có `wandb_run.json`.
+
+Sau khi tải kết quả về Mac, chạy trong `Checkout-system` (đặt `WANDB_API_KEY` trong `.env` hoặc biến môi trường):
+
+```bash
+cd Checkout-system
+T=<thư mục kết quả>/runs/EXP-NEW/task_6
+# 1. Đóng gói: ngưỡng đếm, số đo hỏi lại trên val, sha256. goi.json nằm trong gói dữ liệu đã tải từ web.
+python -m ml.model_store --models-dir /tmp/goi-model pack-task "$T" VN25-t6 \
+  --stage-task <thư mục chạy>/stages/task.json <thư mục chạy>/inputs/task_config.json \
+  --review-ann <gói dữ liệu>/val.json --source <gói dữ liệu>/goi.json --wandb-run "$T/wandb_run.json" \
+  --note "Học 25 sản phẩm VN ở task 6"
+# 2. Đẩy lên Registry (artifact checkout-model, alias = tên phiên bản)
+python -m ml.model_store --models-dir /tmp/goi-model publish VN25-t6
+```
+
+Cờ ngưỡng đếm: task có sẵn `policy.json` thì không cần cờ nào; lần chạy có `calibration_count*.json` (luồng full syn,
+học lại) thì `--calibration <file> --task-id <task>`. Lần chạy mode new (task 6) để ngưỡng trong `stages/task.json`:
+dùng `--stage-task data/training/update-model/new-vn25/stages/task.json <thư mục chạy>/inputs/task_config.json`.
+`pack-task` trải ngưỡng mỗi task ra từng nhãn, ghi `shop_must_filter_labels` và kết quả cổng của lần chạy
+(`stage_gate`) vào `policy.json`, và in cảnh báo nếu lần chạy ra STOP. Việc nạp model 224 nhãn vào backend
+(`slot_total`, `task_skus`, lọc nhãn) vẫn như ghi ở trên: chưa thử với model task 6 thật vì cả ba lần chạy đều STOP.
+
+Mở trang **Phiên bản model** (hoặc bấm "Kiểm tra ngay"): web tự tải bản mới về, kiểm sha256, chạy cổng duyệt và để ở
+trạng thái chờ duyệt. Bật bằng nút Kích hoạt. Không có mạng: nén thư mục `/tmp/goi-model/VN25-t6` thành `.zip` rồi
+bấm "Tải file model lên (.zip)" ở cùng trang.
+
 ## 9. Lần 2: replay ảnh RPC (`new_vn25_replay`)
 
 Lần 1 (campaign `new-vn25`, 20/11) ra STOP. 25 lớp VN chỉ học trên ảnh VN nên "nhận vơ" vật RPC: 19,9% vật Val-B có
